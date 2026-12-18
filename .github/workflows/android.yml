@@ -1,0 +1,630 @@
+name: Build Android Library
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get godot-cpp 4.5
+        uses: actions/checkout@v4
+        with:
+          repository: godotengine/godot-cpp
+          ref: godot-4.5-stable
+          path: godot-cpp
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install SCons
+        run: pip install scons
+
+      - name: Setup Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r23c
+
+      - name: Write project sources
+        run: |
+          mkdir -p src bin
+          cat > src/mesh_builder.h <<'SRC_EOF'
+          #ifndef MESH_BUILDER_H
+          #define MESH_BUILDER_H
+
+          #include <godot_cpp/classes/ref_counted.hpp>
+          #include <godot_cpp/classes/array_mesh.hpp>
+          #include <godot_cpp/classes/image.hpp>
+          #include <godot_cpp/classes/image_texture3d.hpp>
+          #include <godot_cpp/classes/concave_polygon_shape3d.hpp>
+          #include <godot_cpp/variant/packed_float32_array.hpp>
+          #include <godot_cpp/variant/typed_array.hpp>
+
+          namespace godot {
+
+          class MeshBuilder : public RefCounted {
+              GDCLASS(MeshBuilder, RefCounted)
+
+          protected:
+              static void _bind_methods();
+
+          public:
+              MeshBuilder();
+              ~MeshBuilder();
+
+              // Native implementation of build_mesh
+              // Expects: [pos.x, pos.y, pos.z, norm.x, norm.y, norm.z, col.r, col.g, col.b, ...]
+              Ref<ArrayMesh> build_mesh_native(const PackedFloat32Array& data, int stride);
+
+              // Native implementation of 3D texture creation
+              // Converts raw density bytes directly to ImageTexture3D
+              Ref<ImageTexture3D> create_material_texture(const PackedByteArray& data, int width, int height, int depth);
+
+              // Native implementation of collision shape creation
+              // Generates ConcavePolygonShape3D directly from raw vertex data
+              Ref<ConcavePolygonShape3D> build_collision_shape(const PackedFloat32Array& data, int stride);
+
+          	// Fast conversion from PackedByteArray to PackedFloat32Array
+          	PackedFloat32Array bytes_to_floats(const PackedByteArray& data);
+
+          	// Fast ArrayMesh creation specifically for the Building Greedy Mesher
+          	// Bypasses GDScript Variant loop unpacking 
+          	Ref<ArrayMesh> build_building_mesh(const PackedByteArray& vertex_bytes, const PackedByteArray& normal_bytes, const PackedByteArray& uv_bytes, const PackedByteArray& index_bytes, int vertex_count, int index_count);
+          };
+
+          }
+
+          #endif
+          SRC_EOF
+          cat > src/mesh_builder.cpp <<'SRC_EOF'
+          #include "mesh_builder.h"
+          #include <godot_cpp/core/class_db.hpp>
+          #include <godot_cpp/variant/packed_vector3_array.hpp>
+          #include <godot_cpp/variant/packed_color_array.hpp>
+          #include <godot_cpp/variant/packed_vector2_array.hpp>
+          #include <godot_cpp/variant/packed_int32_array.hpp>
+
+          using namespace godot;
+
+          MeshBuilder::MeshBuilder() {
+          }
+
+          MeshBuilder::~MeshBuilder() {
+          }
+
+          void MeshBuilder::_bind_methods() {
+              ClassDB::bind_method(D_METHOD("build_mesh_native", "data", "stride"), &MeshBuilder::build_mesh_native);
+              ClassDB::bind_method(D_METHOD("create_material_texture", "data", "width", "height", "depth"), &MeshBuilder::create_material_texture);
+              ClassDB::bind_method(D_METHOD("build_collision_shape", "data", "stride"), &MeshBuilder::build_collision_shape);
+
+          	// Fast conversion methods and custom building mesher
+          	ClassDB::bind_method(D_METHOD("bytes_to_floats", "data"), &MeshBuilder::bytes_to_floats);
+          	ClassDB::bind_method(D_METHOD("build_building_mesh", "vertex_bytes", "normal_bytes", "uv_bytes", "index_bytes", "vertex_count", "index_count"), &MeshBuilder::build_building_mesh);
+          }
+
+          Ref<ArrayMesh> MeshBuilder::build_mesh_native(const PackedFloat32Array& data, int stride) {
+              if (data.size() == 0 || stride <= 0) {
+                  return Ref<ArrayMesh>();
+              }
+
+              int vertex_count = data.size() / stride;
+              if (vertex_count == 0) {
+                  return Ref<ArrayMesh>();
+              }
+
+              // Direct access for speed
+              const float* src = data.ptr();
+
+              PackedVector3Array vertices;
+              PackedVector3Array normals;
+              PackedColorArray colors;
+
+              vertices.resize(vertex_count);
+              normals.resize(vertex_count);
+              colors.resize(vertex_count);
+
+              // Write pointers for speed
+              Vector3* v_ptr = vertices.ptrw();
+              Vector3* n_ptr = normals.ptrw();
+              Color* c_ptr = colors.ptrw();
+
+              // Assuming stride is 9: pos(3) + norm(3) + color(3)
+              // Optimized: Reinterpret cast for direct memory to struct copy
+              // We process 9 floats per vertex: 3 for pos, 3 for norm, 3 for color
+              for (int i = 0; i < vertex_count; ++i) {
+                  int idx = i * stride;
+
+                  // Direct cast from float* to Vector3*
+                  // Position (floats 0,1,2)
+                  v_ptr[i] = *reinterpret_cast<const Vector3*>(&src[idx]);
+
+                  // Normal (floats 3,4,5)
+                  n_ptr[i] = *reinterpret_cast<const Vector3*>(&src[idx + 3]);
+
+                  // Color (floats 6,7,8) - Source is 3 floats [r, g, b]
+                  // Godot Color struct is 4 floats [r, g, b, a], so we must construct explicit Color
+                  c_ptr[i] = Color(src[idx + 6], src[idx + 7], src[idx + 8]);
+              }
+
+              Array arrays;
+              arrays.resize(Mesh::ARRAY_MAX);
+              arrays[Mesh::ARRAY_VERTEX] = vertices;
+              arrays[Mesh::ARRAY_NORMAL] = normals;
+              arrays[Mesh::ARRAY_COLOR] = colors;
+
+              Ref<ArrayMesh> mesh;
+              mesh.instantiate();
+              mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
+
+              return mesh;
+          }
+
+
+
+          Ref<ImageTexture3D> MeshBuilder::create_material_texture(const PackedByteArray& data, int width, int height, int depth) {
+              Ref<ImageTexture3D> tex;
+
+              int total_voxels = width * height * depth;
+              if (data.size() < total_voxels * 4) {
+                  return tex;
+              }
+
+              const uint8_t* raw_ptr = data.ptr();
+              TypedArray<Image> images;
+
+              for (int z = 0; z < depth; ++z) {
+                  PackedByteArray slice_data;
+                  slice_data.resize(width * height);
+                  uint8_t* slice_ptr = slice_data.ptrw();
+
+                  int z_offset = z * width * height;
+
+                  for (int i = 0; i < width * height; ++i) {
+                      int src_idx = (z_offset + i) * 4;
+                      slice_ptr[i] = raw_ptr[src_idx];
+                  }
+
+                  Ref<Image> img;
+                  img.instantiate();
+                  img->set_data(width, height, false, Image::FORMAT_R8, slice_data);
+                  images.append(img);
+              }
+
+              tex.instantiate();
+              tex->create(Image::FORMAT_R8, width, height, depth, false, images);
+
+              return tex;
+          }
+
+          Ref<ConcavePolygonShape3D> MeshBuilder::build_collision_shape(const PackedFloat32Array& data, int stride) {
+              Ref<ConcavePolygonShape3D> shape;
+
+              int vertex_count = data.size() / stride;
+              if (vertex_count == 0 || vertex_count % 3 != 0) {
+                  return shape;
+              }
+
+              // ConcavePolygonShape3D expects a list of faces (triangles), which is just a flat array of Vector3
+              // Since our data is [pos, norm, col, ...], we need to extract just pos.
+
+              PackedVector3Array faces;
+              faces.resize(vertex_count);
+
+              const float* src = data.ptr();
+              Vector3* dst = faces.ptrw();
+
+              // Optimized extraction loop
+              for (int i = 0; i < vertex_count; ++i) {
+                  // Direct float access is faster than creating Vector3 temporary objects repeatedly
+                  int idx = i * stride;
+                  dst[i].x = src[idx];
+                  dst[i].y = src[idx + 1];
+                  dst[i].z = src[idx + 2];
+              }
+
+              shape.instantiate();
+              shape->set_faces(faces);
+
+              return shape;
+          }
+
+          PackedFloat32Array MeshBuilder::bytes_to_floats(const PackedByteArray& data) {
+              PackedFloat32Array floats;
+              int count = data.size();
+              floats.resize(count);
+
+              const uint8_t* src = data.ptr();
+              float* dst = floats.ptrw();
+
+              for (int i = 0; i < count; ++i) {
+                  dst[i] = static_cast<float>(src[i]);
+              }
+
+              return floats;
+          }
+
+          Ref<ArrayMesh> MeshBuilder::build_building_mesh(const PackedByteArray& vertex_bytes, const PackedByteArray& normal_bytes, const PackedByteArray& uv_bytes, const PackedByteArray& index_bytes, int vertex_count, int index_count) {
+              if (vertex_count <= 0 || index_count <= 0) {
+                  return Ref<ArrayMesh>();
+              }
+
+              PackedVector3Array vertices;
+              PackedVector3Array normals;
+              PackedVector2Array uvs;
+              PackedInt32Array indices;
+
+              vertices.resize(vertex_count);
+              normals.resize(vertex_count);
+              uvs.resize(vertex_count);
+              indices.resize(index_count);
+
+              Vector3* v_ptr = vertices.ptrw();
+              Vector3* n_ptr = normals.ptrw();
+              Vector2* uv_ptr = uvs.ptrw();
+              int32_t* idx_ptr = indices.ptrw();
+
+              const float* src_v = reinterpret_cast<const float*>(vertex_bytes.ptr());
+              const float* src_n = reinterpret_cast<const float*>(normal_bytes.ptr());
+              const float* src_uv = reinterpret_cast<const float*>(uv_bytes.ptr());
+              const int32_t* src_idx = reinterpret_cast<const int32_t*>(index_bytes.ptr());
+
+              // 1. Unpack Vertices (vec3)
+              for (int i = 0; i < vertex_count; ++i) {
+                  v_ptr[i] = Vector3(src_v[i * 3], src_v[i * 3 + 1], src_v[i * 3 + 2]);
+              }
+
+              // 2. Unpack Normals (vec3)
+              for (int i = 0; i < vertex_count; ++i) {
+                  n_ptr[i] = Vector3(src_n[i * 3], src_n[i * 3 + 1], src_n[i * 3 + 2]);
+              }
+
+              // 3. Unpack UVs (vec2)
+              for (int i = 0; i < vertex_count; ++i) {
+                  uv_ptr[i] = Vector2(src_uv[i * 2], src_uv[i * 2 + 1]);
+              }
+
+          	// 4. Unpack Indices (int32)
+          	for (int i = 0; i < index_count; ++i) {
+          		idx_ptr[i] = src_idx[i];
+          	}
+
+              Array arrays;
+              arrays.resize(Mesh::ARRAY_MAX);
+              arrays[Mesh::ARRAY_VERTEX] = vertices;
+              arrays[Mesh::ARRAY_NORMAL] = normals;
+              arrays[Mesh::ARRAY_TEX_UV] = uvs;
+              arrays[Mesh::ARRAY_INDEX] = indices;
+
+              Ref<ArrayMesh> mesh;
+              mesh.instantiate();
+              mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
+
+              return mesh;
+          }
+          SRC_EOF
+          cat > src/terrain_grid.h <<'SRC_EOF'
+          #ifndef TERRAIN_GRID_H
+          #define TERRAIN_GRID_H
+
+          #include <godot_cpp/classes/ref_counted.hpp>
+          #include <godot_cpp/core/class_db.hpp>
+          #include <godot_cpp/classes/node3d.hpp>
+          #include <godot_cpp/variant/vector3.hpp>
+          #include <godot_cpp/variant/vector3i.hpp>
+          #include <godot_cpp/variant/dictionary.hpp>
+          #include <godot_cpp/variant/array.hpp>
+          #include <godot_cpp/templates/hash_set.hpp>
+
+          namespace godot {
+
+          class TerrainGrid : public RefCounted {
+              GDCLASS(TerrainGrid, RefCounted);
+
+          private:
+              HashSet<Vector3i> active_chunks;
+
+          protected:
+              static void _bind_methods();
+
+          public:
+              TerrainGrid();
+              ~TerrainGrid();
+
+              // Manually register a chunk as active (e.g. after async load)
+              void add_chunk(Vector3i coord);
+              // Manually remove a chunk (e.g. after unload)
+              void remove_chunk(Vector3i coord);
+              // Check if chunk is tracked
+              bool has_chunk(Vector3i coord);
+              // Clear all tracking
+              void clear();
+
+              // Main update function
+              // is_above_ground: true = load only Y=0, false = load spherical volume
+              Dictionary update(Vector3 viewer_pos, int render_distance, bool is_above_ground, int chunk_stride);
+
+              // Optimized height lookup for vegetation (Process entire chunk at once)
+              // Returns PackedFloat32Array of heights. If not found, returns -1000.0.
+              // Order: x + z * (size / step)
+              PackedFloat32Array get_chunk_height_map(const PackedFloat32Array &density, int size, int step);
+          };
+
+          }
+
+          #endif
+          SRC_EOF
+          cat > src/terrain_grid.cpp <<'SRC_EOF'
+          #include "terrain_grid.h"
+          #include <godot_cpp/variant/utility_functions.hpp>
+          #include <godot_cpp/core/math.hpp>
+
+          namespace godot {
+
+          void TerrainGrid::_bind_methods() {
+              ClassDB::bind_method(D_METHOD("add_chunk", "coord"), &TerrainGrid::add_chunk);
+              ClassDB::bind_method(D_METHOD("remove_chunk", "coord"), &TerrainGrid::remove_chunk);
+              ClassDB::bind_method(D_METHOD("has_chunk", "coord"), &TerrainGrid::has_chunk);
+              ClassDB::bind_method(D_METHOD("clear"), &TerrainGrid::clear);
+              ClassDB::bind_method(D_METHOD("update", "viewer_pos", "render_distance", "is_above_ground", "chunk_stride"), &TerrainGrid::update);
+              ClassDB::bind_method(D_METHOD("get_chunk_height_map", "density", "size", "step"), &TerrainGrid::get_chunk_height_map);
+          }
+
+          TerrainGrid::TerrainGrid() {}
+
+          TerrainGrid::~TerrainGrid() {}
+
+          void TerrainGrid::add_chunk(Vector3i coord) {
+              active_chunks.insert(coord);
+          }
+
+          void TerrainGrid::remove_chunk(Vector3i coord) {
+              active_chunks.erase(coord);
+          }
+
+          bool TerrainGrid::has_chunk(Vector3i coord) {
+              return active_chunks.has(coord);
+          }
+
+          void TerrainGrid::clear() {
+              active_chunks.clear();
+          }
+
+          Dictionary TerrainGrid::update(Vector3 viewer_pos, int render_distance, bool is_above_ground, int chunk_stride) {
+              Dictionary result;
+              Array to_load;
+              Array to_unload;
+
+              int center_x = (int)Math::floor(viewer_pos.x / chunk_stride);
+              int center_y = (int)Math::floor(viewer_pos.y / chunk_stride);
+              int center_z = (int)Math::floor(viewer_pos.z / chunk_stride);
+
+              // 1. Calculate Unloads
+              // We iterate active_chunks (HashSet iteration is fast)
+              // Godot CPP HashSet iterator usage:
+              List<Vector3i> remove_list;
+
+              for (const Vector3i &coord : active_chunks) {
+                  // Distance check
+                  double dx = (double)(coord.x - center_x);
+                  double dy = (double)(coord.y - center_y);
+                  double dz = (double)(coord.z - center_z);
+                  double dist_xz = Math::sqrt(dx * dx + dz * dz);
+
+                  bool should_unload = false;
+
+                  // Match GDScript logic: "Never unload terrain layers from MIN_Y_LAYER (-20) to 1 within horizontal range"
+                  // This is a "Column Protection" rule
+                  bool is_terrain_layer = (coord.y >= -20 && coord.y <= 1);
+
+                  if (dist_xz > render_distance + 2) {
+                      should_unload = true;
+                  } else if (!is_terrain_layer && Math::abs(dy) > 3) {
+                      // For non-terrain layers (flying high or deep underground clutter?), unload if vertical dist is large
+                      should_unload = true;
+                  }
+
+                  if (should_unload) {
+                      to_unload.append(coord);
+                      remove_list.push_back(coord);
+                  }
+              }
+
+              // Remove unloaded chunks from internal set immediately (so load check knows they are gone? No, load check checks existence)
+              // Actually, we usually want to sync this with the main thread.
+              // But if we return "to_unload", the main thread will remove them.
+              // Should we remove them from 'active_chunks' here?
+              // If we do, and the main thread fails to unload, we are out of sync.
+              // Better to let Main Thread call 'remove_chunk' explicitly.
+              // However, for the 'load' step below, we need to know what IS active.
+              // Let's assume the main thread will handle the unloads.
+
+              // 2. Calculate Loads
+              // Iterate volume
+
+              // Define Y layers to scan
+              // GDScript: if is_above_ground, load only Y=0. Else load center_y -1, 0, +1, and 0.
+              List<int> y_layers;
+              if (is_above_ground) {
+                  y_layers.push_back(0);
+              } else {
+                  y_layers.push_back(center_y - 1);
+                  y_layers.push_back(center_y);
+                  y_layers.push_back(center_y + 1);
+                  if (center_y != 0) y_layers.push_back(0); // Always keep Y=0 loaded?
+              }
+
+              // Square loop around center
+              int r = render_distance;
+
+              for (int x = center_x - r; x <= center_x + r; ++x) {
+                  for (int z = center_z - r; z <= center_z + r; ++z) {
+                      // Circular check
+                      double dist_sq = (double)((x - center_x) * (x - center_x) + (z - center_z) * (z - center_z));
+                      if (dist_sq > r * r) continue;
+
+                      for (int y : y_layers) {
+                          if (y < -20 || y > 40) continue; // Bounds check
+
+                          Vector3i coord(x, y, z);
+                          if (!active_chunks.has(coord)) {
+                              to_load.append(coord);
+
+                              // Limit load count per frame? 
+                              // No, return ALL candidates, let GDScript throttle.
+                              // Or we can throttle here?
+                              // Better to return all candidates and let GDScript pick the first N.
+                          }
+                      }
+                  }
+              }
+
+              result["load"] = to_load;
+              result["unload"] = to_unload;
+              return result;
+          }
+
+          // namespace godot continue
+
+          PackedFloat32Array TerrainGrid::get_chunk_height_map(const PackedFloat32Array &density, int size, int step) {
+              PackedFloat32Array heights;
+              int density_size = 33; // Default for 32 stride + 1 padding
+              if (density.size() < density_size * density_size * density_size) {
+                  // Safety check, return empty or full of errors?
+                  // Just return empty, script can check size
+                  return heights;
+              }
+
+              // Reserve memory
+              int grid_points_side = (size + step - 1) / step; // ceil div? No, range is exclusive in GDScript: 0, 2, ... < 32. Count = 16.
+              // GDScript: range(0, 32, 2) -> 0, 2, ..., 30. (16 points)
+              grid_points_side = (size + step - 1) / step; 
+
+              // But exact count is `(size - 1) / step + 1` if inclusive?
+              // range(0, size, step): count = ceil(size/step).
+              int count = 0;
+              for (int i = 0; i < size; i+=step) count++;
+
+              heights.resize(count * count);
+
+              int write_idx = 0;
+
+              for (int x = 0; x < size; x += step) {
+                  for (int z = 0; z < size; z += step) {
+                      float height = -1000.0f;
+
+                      // Scan Y column from top to bottom
+                      float prev_dens = 1.0f;
+
+                      // Indexing: local_x + (local_z * 33 * 33) + (iy * 33)
+                      int col_offset = x + (z * density_size * density_size);
+
+                      for (int iy = density_size - 1; iy >= 0; iy--) {
+                          int index = col_offset + (iy * density_size);
+                          float d = density[index];
+
+                          if (d < 0.0f) {
+                              // Surface found
+                              float local_h;
+                              if (iy < density_size - 1) {
+                                   float t = prev_dens / (prev_dens - d);
+                                   local_h = (float)(iy + 1) - t;
+                              } else {
+                                   local_h = (float)iy;
+                              }
+                              height = local_h;
+                              break; 
+                          }
+                          prev_dens = d;
+                      }
+                      heights[write_idx++] = height;
+                  }
+              }
+
+              return heights;
+          }
+
+
+          } // namespace godot
+          SRC_EOF
+          cat > src/register_types.h <<'SRC_EOF'
+          #ifndef HIGH_PERFORMANCE_REGISTER_TYPES_H
+          #define HIGH_PERFORMANCE_REGISTER_TYPES_H
+
+          #include <godot_cpp/core/class_db.hpp>
+
+          using namespace godot;
+
+          void initialize_high_performance_module(ModuleInitializationLevel p_level);
+          void uninitialize_high_performance_module(ModuleInitializationLevel p_level);
+
+          #endif // HIGH_PERFORMANCE_REGISTER_TYPES_H
+          SRC_EOF
+          cat > src/register_types.cpp <<'SRC_EOF'
+          #include "register_types.h"
+          #include "mesh_builder.h"
+          #include "terrain_grid.h"
+
+          #include <gdextension_interface.h>
+          #include <godot_cpp/core/defs.hpp>
+          #include <godot_cpp/godot.hpp>
+
+          using namespace godot;
+
+          void initialize_high_performance_module(ModuleInitializationLevel p_level) {
+              if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
+                  return;
+              }
+
+              ClassDB::register_class<MeshBuilder>();
+              ClassDB::register_class<TerrainGrid>();
+          }
+
+          void uninitialize_high_performance_module(ModuleInitializationLevel p_level) {
+              if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
+                  return;
+              }
+          }
+
+          extern "C" {
+          // Initialization.
+          GDExtensionBool GDE_EXPORT high_performance_library_init(GDExtensionInterfaceGetProcAddress p_get_proc_address, const GDExtensionClassLibraryPtr p_library, GDExtensionInitialization *r_initialization) {
+              godot::GDExtensionBinding::InitObject init_obj(p_get_proc_address, p_library, r_initialization);
+
+              init_obj.register_initializer(initialize_high_performance_module);
+              init_obj.register_terminator(uninitialize_high_performance_module);
+              init_obj.set_minimum_library_initialization_level(MODULE_INITIALIZATION_LEVEL_SCENE);
+
+              return init_obj.init();
+          }
+          }
+          SRC_EOF
+          cat > SConstruct <<'SRC_EOF'
+          #!/usr/bin/env python
+          env = SConscript("godot-cpp/SConstruct")
+          env.Append(CPPPATH=["src/"])
+          sources = Glob("src/*.cpp")
+          library = env.SharedLibrary("bin/libhigh_performance{}{}".format(env["suffix"], env["SHLIBSUFFIX"]), source=sources)
+          Default(library)
+          SRC_EOF
+
+      - name: Build arm64 debug
+        env:
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: scons platform=android arch=arm64 target=template_debug
+
+      - name: Build arm64 release
+        env:
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: scons platform=android arch=arm64 target=template_release
+
+      - name: List results
+        run: ls -la bin
+
+      - name: Upload libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-libs
+          path: bin/*.so
