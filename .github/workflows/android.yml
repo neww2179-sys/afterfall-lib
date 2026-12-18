@@ -22,11 +22,11 @@ jobs:
       - name: Install SCons
         run: pip install scons
 
-      - name: Setup Android NDK
-        id: ndk
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r23c
+      - name: Install Android NDK 28.1
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;28.1.13356709"
+          ls $ANDROID_HOME/ndk
 
       - name: Write project sources
         run: |
@@ -611,13 +611,9 @@ jobs:
           SRC_EOF
 
       - name: Build arm64 debug
-        env:
-          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: scons platform=android arch=arm64 target=template_debug
 
       - name: Build arm64 release
-        env:
-          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: scons platform=android arch=arm64 target=template_release
 
       - name: List results
